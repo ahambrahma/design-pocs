@@ -506,9 +506,15 @@ func (r *recovery) loadFile(dataPath string) error {
 }
 
 // readHintFile reads all records of a hint file. It fails if any record is
-// damaged, or if the records don't describe the data file exactly (they must
-// end where the data file ends). Nothing is applied until the whole hint
-// checks out, so a bad hint never leaves half its records in keyDir.
+// damaged, or if the records don't describe the data file exactly. Merge
+// writes one hint record per data entry, in order, so the records must tile
+// the data file: each entry starts where the previous one ended, and the last
+// one ends where the file ends. This catches a hint cut short by a crash, and
+// also a missing, duplicated or misplaced record, which a single total (sum
+// of sizes, or end of the last record) can miss when two mistakes cancel out.
+//
+// Nothing is applied until the whole hint checks out, so a bad hint never
+// leaves half its records in keyDir.
 func readHintFile(hintPath string, dataFile *os.File) ([]hintRecord, error) {
 	f, err := os.Open(hintPath)
 	if err != nil {
@@ -517,26 +523,30 @@ func readHintFile(hintPath string, dataFile *os.File) ([]hintRecord, error) {
 	defer f.Close()
 
 	var records []hintRecord
-	var offset, dataEnd int64
+	var hintOffset int64 // where the next hint record starts in the hint file
+	var dataOffset int64 // where the next entry must start in the data file
 	for {
-		h, err := readHintRecord(f, offset)
+		h, err := readHintRecord(f, hintOffset)
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("hint record at offset %d: %w", offset, err)
+			return nil, fmt.Errorf("hint record at offset %d: %w", hintOffset, err)
+		}
+		if h.offset != dataOffset {
+			return nil, fmt.Errorf("hint record for key %q points at data offset %d, expected %d", h.key, h.offset, dataOffset)
 		}
 		records = append(records, h)
-		offset += int64(h.size())
-		dataEnd = max(dataEnd, h.offset+entrySize(len(h.key), h.valueSize))
+		hintOffset += int64(h.size())
+		dataOffset += entrySize(len(h.key), h.valueSize)
 	}
 
 	info, err := dataFile.Stat()
 	if err != nil {
 		return nil, err
 	}
-	if info.Size() != dataEnd {
-		return nil, fmt.Errorf("hint covers %d bytes but the data file has %d", dataEnd, info.Size())
+	if info.Size() != dataOffset {
+		return nil, fmt.Errorf("hint covers %d bytes but the data file has %d", dataOffset, info.Size())
 	}
 	return records, nil
 }

@@ -1258,6 +1258,40 @@ func TestReopenFallsBackFromBadHint(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
+		"record missing from the middle": func(t *testing.T, _, hintPath string) {
+			// The last record still ends where the data file ends, so only
+			// checking the end would accept this hint and lose the key.
+			var records []hintRecord
+			f, err := os.Open(hintPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for offset := int64(0); ; {
+				h, err := readHintRecord(f, offset)
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				records = append(records, h)
+				offset += int64(h.size())
+			}
+			f.Close()
+			if len(records) < 3 {
+				t.Fatalf("need at least 3 hint records, got %d", len(records))
+			}
+
+			var buf []byte
+			for i, h := range records {
+				if i != 1 {
+					buf = append(buf, h.encode()...)
+				}
+			}
+			if err := os.WriteFile(hintPath, buf, 0644); err != nil {
+				t.Fatal(err)
+			}
+		},
 		"data longer than hint": func(t *testing.T, dataPath, _ string) {
 			// Data written but its hint record never made it (and the data
 			// itself is torn, so the scan has to truncate it too).

@@ -222,6 +222,9 @@ func (r *mergeRun) copyEntriesToKeep(filePath string, file *os.File) (map[string
 			valueSize:       uint32(len(entry.value)),
 			seq:             entry.seq,
 		}
+
+		// Validates whether the key still points to this file or not. Essentially a double-check
+		// If it does, only then we end up appending to the merge run output file
 		if r.b.keyDirPointsTo(string(entry.key), original) {
 			merged, err := r.append(entry)
 			if err != nil {
@@ -284,6 +287,8 @@ func (r *mergeRun) append(entry dataEntry) (keyDirEntry, error) {
 	defer b.mtx.Unlock()
 
 	size := int64(entry.size())
+
+	// Roll over case - new file gets created
 	if r.out != nil && r.out.dataOffset+size > b.maxFileSizeBytes {
 		fmt.Printf("Merge output %s is full at offset %d, starting a new one\n", r.out.dataPath, r.out.dataOffset)
 		err := r.out.finish()
@@ -292,6 +297,8 @@ func (r *mergeRun) append(entry dataEntry) (keyDirEntry, error) {
 			return keyDirEntry{}, fmt.Errorf("finish full merge output: %w", err)
 		}
 	}
+
+	// Roll over case and first time merge happens
 	if r.out == nil {
 		out, err := b.createMergeSegmentLocked()
 		if err != nil {
@@ -305,6 +312,7 @@ func (r *mergeRun) append(entry dataEntry) (keyDirEntry, error) {
 	if err != nil {
 		return keyDirEntry{}, fmt.Errorf("append merged entry: %w", err)
 	}
+
 	// Not live yet: keyDir still points at the original until mergeFile switches
 	// it. (A tombstone is never live.)
 	b.statsLocked(r.out.dataPath).recordWrite(size, false, entry.seq)

@@ -1,184 +1,244 @@
-# Bitcask POC
+# Bitcask
 
-A small Go implementation of [Bitcask](https://riak.com/assets/bitcask-intro.pdf), the log-structured key-value storage engine from Riak.
+A small Go implementation of [Bitcask](https://riak.com/assets/bitcask-intro.pdf), the log-structured key-value storage engine behind Riak. It's a learning project. It aims to be correct under concurrency and crashes, and it notes where it follows or departs from Riak's Bitcask, LevelDB and RocksDB.
 
-## Core idea
+**Contents**
 
-- Every write is **appended** to the active data file. Nothing is updated in place.
-- An in-memory hash index, the **keyDir**, maps each key to the location of its latest value: file, offset and value size.
-- A read is one index lookup plus one disk read.
-- Old values and deleted keys pile up on disk. **Merge** rewrites only the live entries into new files and deletes the old ones.
+- [How it works](#how-it-works)
+- [Usage](#usage)
+- [On-disk format](#on-disk-format)
+- [Write path](#write-path)
+- [Read path](#read-path)
+- [Merge](#merge)
+- [Recovery](#recovery)
+- [Concurrency](#concurrency)
+- [Limitations and future work](#limitations-and-future-work)
+- [Code layout](#code-layout)
 
-## Code layout
+## How it works
 
-| File         | What's in it |
-|--------------|--------------|
-| `bitcask.go` | `BitCask` struct, `Open`, `Close`, `Put`/`Delete`/`Get`, per-file stats, recovery |
-| `merge.go`   | `Merge`, `StartMerger`, file selection and merge files |
-| `format.go`  | On-disk formats: `dataEntry`, `hintRecord`, encode and read |
-| `main.go`    | Small demo program |
+```
+             Put / Delete                          Get
+                  │                                 │
+                  ▼                                 ▼
+   ┌──────────────────────────────┐     ┌────────────────────────┐
+   │ keyDir (in memory)           │◀────│ key → file, offset,    │
+   │ key → latest entry's location│     │       value size, seq  │
+   └──────────────────────────────┘     └────────────────────────┘
+                  │ append                          │ one read
+                  ▼                                 ▼
+   1.data   4.data   7.data  ...  9.data (active, append-only)
+     ▲         ▲
+     └─ merge rewrites the live entries of old files into new files (+ .hint)
+```
 
-## On-disk formats
+- **Every write is appended** to the active data file. Nothing on disk is ever updated in place.
+- **The keyDir**, an in-memory hash map, points each key at the location of its latest value. A read is one map lookup plus one disk read.
+- **Deletes append a tombstone** and remove the key from the keyDir.
+- **Old values and tombstones pile up.** Merge rewrites the live entries of files that are mostly dead into new files and deletes the old ones.
+- **On startup**, the keyDir is rebuilt from the files: from hint files where they exist, and by scanning data files otherwise.
 
-Data files are named `N.data`. All files, whether written by `Put` or by merge, take their number `N` from one counter, so a number is never reused. A higher number does **not** mean newer data, since merge writes old entries into new files. Sequence numbers say which write is newer. Only merge output has a hint file, `N.hint`.
+## Usage
 
-### Data entry (`N.data`)
+The package is `main` for now, so it's used from [main.go](main.go):
 
-| Field  | Size | Notes                                                   |
-|--------|------|---------------------------------------------------------|
-| crc    | 4    | CRC32 (IEEE) over every byte after it                   |
-| seq    | 8    | sequence number: +1 on every `Put`/`Delete`, higher = newer |
-| ksz    | 4    | key length                                              |
-| vsz    | 4    | value length                                            |
-| flag   | 1    | `0` = normal, `1` = tombstone (delete)                  |
-| key    | ksz  |                                                         |
-| value  | vsz  | empty for tombstones                                    |
+```go
+db, err := Open("data")       // creates the directory or recovers what's in it
+if err != nil { ... }
+defer db.Close()
 
-All integers are little-endian. The header is 21 bytes.
+db.StartMerger(time.Minute)   // optional: background compaction
 
-### Hint entry (`N.hint`, merge output only)
-
-One per entry in the matching merge data file, so a restart can rebuild the keyDir without reading values. Recovery uses a hint only if every record passes its CRC and the records end exactly where the data file ends; otherwise it scans the data file.
-
-| Field  | Size | Notes                                        |
-|--------|------|----------------------------------------------|
-| crc    | 4    | CRC32 (IEEE) over every byte after it        |
-| seq    | 8    | copied from the data entry                   |
-| ksz    | 4    | key length                                   |
-| vsz    | 4    | value length                                 |
-| flag   | 1    | `1` = tombstone that merge kept              |
-| offset | 8    | where the entry starts in the `.data` file   |
-| key    | ksz  |                                              |
-
-The header is 29 bytes.
-
-## Operations
+db.Put([]byte("k"), []byte("v"))
+v, err := db.Get([]byte("k")) // errors.Is(err, ErrKeyNotFound) if missing or deleted
+db.Delete([]byte("k"))
+```
 
 | Method               | What it does |
 |----------------------|--------------|
-| `Open(dir)`          | Opens the store in `dir` (creating it if needed), rebuilds keyDir and stats from the files there, and starts a fresh active file. See [Recovery](#recovery-phase-3-done). |
-| `Put(k, v)`          | Appends an entry with the next sequence number and points keyDir at it. Starts a new active file (next file number) once the current one reaches `maxFileSizeBytes` (64 KiB). |
-| `Delete(k)`          | Appends a tombstone (`flag=1`) and removes the key from keyDir. |
-| `Get(k)`             | Looks up keyDir, reads the entry and checks its CRC. Returns `ErrKeyNotFound` for missing or deleted keys. |
-| `Merge()`            | Compacts files with enough dead space. See [Merge design](#merge-design). |
-| `StartMerger(every)` | Runs `Merge` in the background when a file becomes worth merging, plus every `every` as a fallback, until `Close`. |
-| `Close()`            | Stops the merger, waits for any running merge, closes all files. |
+| `Open(dir)`          | Opens the store in `dir`, creating it if needed. It rebuilds the keyDir and file stats from the files there, then starts a fresh active file. See [Recovery](#recovery). |
+| `Put(k, v)`          | Appends an entry and points the keyDir at it. |
+| `Delete(k)`          | Appends a tombstone and removes the key from the keyDir. |
+| `Get(k)`             | Looks up the keyDir and reads the entry, checking its CRC. Returns `ErrKeyNotFound` for missing or deleted keys. |
+| `Merge()`            | Compacts the files that have enough dead space. See [Merge](#merge). |
+| `StartMerger(every)` | Runs `Merge` in the background whenever a file becomes worth merging, and every `every` as a fallback, until `Close`. |
+| `Close()`            | Stops the merger, waits for a running merge, and closes all files. Safe to call twice. |
 
-### Concurrency
+Run the demo and the tests:
 
-- `mtx` (an `RWMutex`) protects keyDir, the file handles, the file stats and the sequence and file-number counters. `Get` takes the read lock and `Put`/`Delete` take the write lock.
-- `Put`/`Delete` take their sequence number under the same lock that updates keyDir, so sequence order always matches the order keyDir saw the writes in.
-- `mergeMtx` makes sure only one merge runs at a time. It is always taken before `mtx`, never while holding it, to avoid deadlocks.
-- `Merge` holds `mtx` only briefly, so normal reads and writes keep running while it works.
+```bash
+go run .            # writes and reads 10,000 keys in the current directory
+go test -race ./...
+```
 
-## Merge design
-  
-This is the design, modelled on Riak's Bitcask, and the phases it was built in. All three phases are done: phase 1 (file selection), phase 2 (sequence numbers, fresh output files, tombstones) and phase 3 (recovery).
+Running the demo again reopens the same files: recovery loads them, and writing continues in a new file.
+
+## On-disk format
+
+A store is a directory of numbered files:
+
+- **`N.data`:** data files, an append-only sequence of entries.
+- **`N.hint`:** an index of one data file. Only files written by merge have one.
+
+All file numbers come from **one counter** (`nextFileID`), whether the file was written by `Put` or by merge, so a number is never reused. A higher number does **not** mean newer data, because merge writes old entries into new files. [Sequence numbers](#sequence-numbers) decide which write is newer.
+
+### Data entry
+
+| Field  | Size | Notes                                                       |
+|--------|------|-------------------------------------------------------------|
+| crc    | 4    | CRC32 (IEEE) over every byte after it                       |
+| seq    | 8    | sequence number: +1 on every `Put`/`Delete`, higher = newer |
+| ksz    | 4    | key length                                                  |
+| vsz    | 4    | value length                                                |
+| flag   | 1    | `0` = value, `1` = tombstone                                |
+| key    | ksz  |                                                             |
+| value  | vsz  | empty for tombstones                                        |
+
+The header is 21 bytes. All integers are little-endian.
+
+### Hint record
+
+There is one hint record per entry in the matching data file. Recovery can then rebuild the keyDir without reading any values.
+
+| Field  | Size | Notes                                      |
+|--------|------|--------------------------------------------|
+| crc    | 4    | CRC32 (IEEE) over every byte after it      |
+| seq    | 8    | copied from the data entry                 |
+| ksz    | 4    | key length                                 |
+| vsz    | 4    | value length                               |
+| flag   | 1    | `1` = a tombstone that merge kept          |
+| offset | 8    | where the entry starts in the `.data` file |
+| key    | ksz  |                                            |
+
+The header is 29 bytes.
+
+## Write path
+
+`Put` and `Delete` share one function, `put`. Under the write lock it:
+
+1. takes the next sequence number
+2. encodes the entry and writes it at the end of the active file
+3. marks the key's previous entry as dead in that file's [stats](#choosing-files)
+4. points the keyDir at the new entry, or removes the key for a tombstone
+5. once the active file reaches `maxFileSizeBytes` (64 KiB), switches to a new active file with the next file number
+
+A file can therefore end up one entry larger than `maxFileSizeBytes`.
+
+### Sequence numbers
+
+Every entry carries an 8-byte sequence number. It goes up by one on every `Put` and `Delete`, merge copies it unchanged, and it is also kept in the keyDir. It exists because merge breaks positional order. Once old entries are rewritten into new files, "a later file or a larger offset is newer" no longer holds, so recovery needs another way to tell which copy of a key is the latest.
+
+- **It is assigned under the same lock that updates the keyDir.** The order of sequence numbers therefore always matches the order the keyDir saw the writes in.
+- **The counter isn't stored anywhere.** `Open` sets it to the highest sequence number on disk plus one.
+- **Why not a timestamp?** The Bitcask paper uses a `tstamp` in seconds. Two writes in the same second would tie, and a clock that jumps backwards would make a newer write look older. LevelDB and RocksDB use sequence numbers for the same reason.
+
+### Durability
+
+`Put` does **not** fsync, which matches Riak's default (`sync_strategy = none`) and LevelDB/RocksDB's `sync = false`.
+
+| Failure | What happens to recent writes |
+|---|---|
+| The process crashes | **Nothing is lost.** The data is already in the OS page cache. |
+| The OS crashes or the power fails | The last few seconds of writes can be lost. The last entry may be half-written, and [recovery](#recovery) cuts it off. |
+
+Merge does fsync, because it deletes files. See [Running a merge](#running-a-merge).
+
+## Read path
+
+`Get` takes the read lock, looks the key up in the keyDir and reads the entry. The read lock is **held during the disk read**, so merge can't close or delete the file mid-read.
+
+The entry's CRC is checked. If the entry's key doesn't match the requested key, or the entry is a tombstone, the keyDir itself is wrong. That's reported as an index error, not as a missing key.
+
+## Merge
 
 ### Live and dead entries
 
-An entry is **live** when keyDir points at it. Everything else in a file is **dead**:
+An entry is **live** when the keyDir points at it. Everything else in a file is **dead**:
 
 - an older value of a key that was overwritten
 - the value of a key that was deleted
-- tombstones themselves (keyDir never points at a tombstone)
+- tombstones themselves (the keyDir never points at a tombstone)
 
-Merge exists to reclaim dead space. It copies live entries, plus tombstones that are still needed, into new files and deletes the old files.
+Merge copies live entries, plus the tombstones that are still needed, into new files, then deletes the old files.
 
-### Choosing which files to merge (phase 1, done)
+### Choosing files
 
-Rewriting a file costs I/O, so merge only rewrites files that are worth it. Every data file has stats (`fileStats`): total keys and bytes, plus live keys and bytes. They are updated as things happen:
+Rewriting a file costs I/O, so merge only rewrites files where it pays off. Rewriting data that hasn't changed is called **write amplification**, and it is the main cost of compaction in both Bitcask and LSM trees.
+
+Every data file has stats (`fileStats`): total keys and bytes, live keys and bytes, and the smallest sequence number in the file (`minSeq`). They are kept up to date as things happen:
 
 | Event | Effect on stats |
 |-------|-----------------|
 | `Put` writes an entry | active file: +1 total, +1 live |
 | `Delete` writes a tombstone | active file: +1 total (never live) |
 | A key is overwritten or deleted | the file holding the old version: −1 live |
-| Merge copies an entry | merge file: +1 total, but **not** live yet |
-| Merge switches keyDir to the copy | merge file: +1 live |
+| Merge copies an entry | output file: +1 total, **not** live yet |
+| Merge points the keyDir at the copy | output file: +1 live |
 | A file is merged away | its stats are dropped |
 
-A copy only becomes live once keyDir points at it. So if a `Put` wins the race against a merge, or a merge fails halfway, the copies it wrote are correctly counted as dead.
+A copy only counts as live once the keyDir points at it. If a concurrent `Put` wins over a copy, or a merge fails partway, the copies stay correctly counted as dead.
 
-A file is merged when **either** trigger is reached:
+A file is merged when **either** threshold is reached:
 
-- **Fragmentation ≥ 40%**: at least 40% of its keys are dead (Riak's default).
-- **Dead bytes ≥ half of `maxFileSizeBytes`**: catches files with a few large dead values.
+- **Fragmentation ≥ 40%:** at least 40% of its entries are dead. This is Riak's default.
+- **Dead bytes ≥ half of `maxFileSizeBytes`:** catches files with a few large dead values.
 
-Files below both thresholds are skipped, so unchanged data isn't copied again and again. Rewriting data that didn't change is called **write amplification**, and it's the main cost of compaction in both Bitcask and LSM trees. The thresholds are fields (`mergeTriggerFragmentation`, `mergeTriggerDeadBytes`) so tests can set them to 0 to merge everything.
-
-The active file is never merged.
+The active file is never merged. The thresholds are fields (`mergeTriggerFragmentation`, `mergeTriggerDeadBytes`), so tests can set them to 0 to merge everything.
 
 ### When merge runs
 
-LSM trees don't compact on a timer. They recompute a compaction score whenever the data's shape changes, and compact as soon as a score crosses its limit. Riak's Bitcask is closer to a timer: Riak periodically asks Bitcask whether any file needs merging. This implementation does both:
+`StartMerger` runs a background goroutine that merges in two situations:
 
-- **Event-driven.** `put` wakes the background merger when:
-  - an older (non-active) file **crosses** a threshold. This fires only at the crossing, not on every later write, so a file that keeps failing to merge can't trigger a merge on every `Put`.
-  - the active file rotates and the file just closed already qualifies. It may have crossed a threshold while active, when merge had to skip it.
-- **Timer fallback.** `StartMerger(every)` also runs `Merge` every `every`.
+- **Event-driven.** `Put` wakes the merger when:
+  - an older file **crosses** a threshold. It fires only at the crossing, so a file that keeps failing to merge can't trigger a merge on every `Put`.
+  - the active file rotates and the file just closed already qualifies. It may have crossed a threshold while it was active, when merge had to skip it.
+- **Timer fallback:** every `every`.
 
-The wake-up is a channel with room for one signal, sent without blocking. If a signal is already waiting, new ones are dropped, since a single `Merge` handles every file that qualifies at that point.
+LSM trees are event-driven: they recompute a compaction score when the data changes shape. Riak's Bitcask is timer-driven: Riak periodically asks whether any file needs merging. This implementation does both.
 
-### Corrupted entries
+The wake-up is a channel with room for one signal, sent without blocking. If a signal is already waiting, new ones are dropped, because one `Merge` handles every file that qualifies at that point. `merger.wg` lets `Close` wait for the goroutine to exit.
 
-If merge finds an entry whose CRC doesn't match, **merging that file fails and the file is kept.** `Merge` returns `errCorruptEntry`, and `Get` for that key keeps reporting the corruption. Skipping the bad entry and deleting the file would destroy data keyDir may still point at. LevelDB and RocksDB behave the same way: compaction fails on a bad checksum and leaves its input files alone, and repair is a separate, deliberate step.
+### Running a merge
 
-After that, merge **skips the file** (`corruptFiles`) instead of retrying it on every run. Retrying can't fix corruption; it would only copy the same good entries into new output and fail again. RocksDB similarly stops compacting once it hits corruption. The file stays on disk and still counts when deciding whether tombstones are needed. The skip list lives in memory only.
+`Merge` holds `mergeMtx` throughout, so only one merge runs at a time. It picks the qualifying files and processes them **oldest first** (by `minSeq`); [tombstones](#tombstones) explains why. For each file:
 
-This is about corruption in the **middle** of an immutable file. A cut-off **last** entry, left by a crash during a write, is normal. Recovery handles it by cutting the file back to the last complete entry (see [Recovery](#recovery-phase-3-done)). Because recovery can't tell the two apart, a file with corruption in the middle is also truncated at the bad entry the next time it is scanned on `Open`.
+1. **Copy phase.** Scan the file. Copy each live entry, and each tombstone that is still needed, into the merge's current output file. This is the slow part, so it holds the store's lock only briefly for each entry. `Put`, `Delete` and `Get` keep running.
+2. **Switch-over,** under the write lock:
+   - fsync the output.
+   - For each copied key, point the keyDir at the copy **only if it still points at the original**. If a `Put` or `Delete` changed the key during the copy phase, the newer write wins.
+   - Delete the old file and its hint.
 
-### Sequence numbers (phase 2, done)
+Output files:
 
-When the same key appears in several files, recovery has to decide which copy is newest.
+- **Always new.** An output file is created on the first copy, so a merge with nothing to copy writes nothing. A new one is started when the current one is full. Each output is an `N.data` + `N.hint` pair.
+- **Ordinary files once the merge finishes.** A later merge picks them up like any other file. No merge appends to an older merge's output.
+- **Durable before anything is deleted.** The directory is fsynced when an output file is created, because syncing a file makes its contents durable but not its name. Without it, a crash could lose the new file after the old one is already gone.
 
-- For files written by `Put`, position already says it: a later file is newer, and a larger offset within a file is newer.
-- Merge output breaks that. Merge writes **old** entries into **new** files, so file number no longer means "newer".
+The state of one merge (`out`, the output being written, and `outputs`, every file it created) lives in a `mergeRun`.
 
-So every entry carries an **8-byte sequence number** (`seq`) that increases by one on every `Put` and `Delete`:
+**A write during the copy phase.** Say merge has copied `b`, and then a `Delete(b)` lands before the switch-over. The switch-over sees that the keyDir no longer points at the original and leaves it alone, so `b` stays deleted. The copy that was already written to the output is dead. It is ordinary garbage, and a later merge removes it.
 
-- It is written into each data entry and hint entry, and kept in keyDir.
-- Merge copies it unchanged.
-- Recovery keeps, for each key, the copy with the **highest sequence number**. Two different writes never share one. An equal sequence number means the same write was found twice, for example a merge copy whose original wasn't deleted yet.
-- It isn't stored separately. On `Open`, recovery sets the counter (`nextSeq`) to the highest sequence number it found plus one.
+### Tombstones
 
-The Bitcask paper uses `tstamp` in seconds instead. Two writes in the same second tie, and a clock that jumps backwards can make a newer write look older. Sequence numbers are a deliberate step away from the paper, and they're how LevelDB and RocksDB order writes in their LSM trees.
-
-### Fresh output files and one numbering scheme (phase 2, done)
-
-- Every merge writes **new** output files (`N.data` + `N.hint`). An output file is created only when the first entry is copied, so a merge with nothing to copy writes nothing. A new output file is started when the current one reaches `maxFileSizeBytes`.
-- Output files take their number from the **same counter** as files written by `Put` (`nextFileID`).
-- Once a merge finishes, its output files are ordinary immutable files. A later merge picks them up like any other file once they have enough dead space. No merge ever appends to an older merge's output.
-- The state of one merge (the output file being written, and which files it created) lives in a `mergeRun`.
-- Before an old file is deleted, its copies are fsynced, and so is the **directory**, when each output file is created. Syncing a file only makes its contents durable, not its name, so without the directory sync a crash could lose the new file after the old one is gone.
-
-### Tombstones must sometimes survive a merge (phase 2, done)
-
-Dropping every tombstone was only safe while merge rewrote all old files at once. With selective merging it can bring deleted keys back:
+Merge only rewrites some files, so dropping every tombstone it sees could bring deleted keys back:
 
 ```
 1.data:  put(k, "v1")   ← mostly live, NOT merged
 2.data:  delete(k)      ← mostly dead, merged
 ```
 
-If merge drops the tombstone from `2.data` and deletes the file, a restart finds `k = "v1"` in `1.data` and nothing saying it was deleted, so `k` comes back.
+If merge dropped the tombstone and deleted `2.data`, a restart would find `k = "v1"` in `1.data` with nothing saying it was deleted.
 
-Rule: **a tombstone can be dropped only if no remaining file could hold an older value of its key.** We don't track which keys each file holds, so the check is conservative. Each file's stats record the smallest sequence number in it (`minSeq`). A tombstone with sequence number `S` is copied forward if any other file has `minSeq < S`. Two kinds of file don't count:
+**Rule: a tombstone can be dropped only if no remaining file could hold an older value of its key.** Files don't record which keys they hold, so the check is conservative. A tombstone with sequence number `S` is kept if any other file has `minSeq < S`. Two kinds of file don't count:
 
-- the tombstone's own file, which is being merged away
-- this merge's own output. It holds tombstones and values that were live when copied. A live value is always newer than any tombstone for the same key in the files this merge reads, because otherwise the tombstone would have removed it from keyDir. That stays true even if the copy then loses a race with a concurrent `Delete`.
+- **the tombstone's own file,** which is being merged away
+- **this merge's own outputs.** They hold copies of values that were live when copied, and a live value is always newer than any tombstone for the same key in the files being merged. Otherwise the tombstone would have removed it from the keyDir.
 
-A file that **failed** to merge, for example because it's corrupted, is still on disk, so it still counts.
+A file that **failed** to merge, for example because it is corrupted, is still on disk, so it still counts. Merging oldest first means the older files that might hold a deleted value have often been merged away by the time merge reaches the tombstone, so more tombstones can be dropped. A kept tombstone gets a hint record with `flag = 1`.
 
-Merge processes files **oldest first** (by `minSeq`). By the time it reaches a tombstone, the older files that might hold the deleted value have often been merged away already, so more tombstones can be dropped.
+LSM trees follow the same rule: a tombstone can only be dropped once nothing older remains below it. RocksDB drops them when compacting into the bottom level.
 
-Kept tombstones also get a hint record with `flag = 1`, so recovery sees them without reading the data file.
-
-#### Worked examples
-
-Assume tiny files that rotate after a few entries, and the 40% fragmentation threshold.
-
-**Example 1: the tombstone is dropped.**
+**Example 1: the tombstone is dropped.** Assume tiny files that rotate after a few entries.
 
 ```
 seq 1  put(a)      ┐
@@ -190,19 +250,19 @@ seq 6  put(c)      ┘─ 2.data   1 of 2 dead (50%) → selected
                       3.data (active)
 ```
 
-Both old files qualify, and merge runs them oldest first: `[1.data, 2.data]`.
+Merge runs `[1.data, 2.data]`, oldest first.
 
 1. Merging `1.data`:
    - `a` is live → copied into a new output, `4.data`.
-   - Both `k` entries are not live (the first was overwritten, then `k` was deleted) → skipped. **The old values of `k` are gone.**
-   - `b` is live. `4.data` is full, so it is finished and a new `5.data` is created → `b` is copied there.
-   - Switch-over: sync, point `keyDir` at the copies, delete `1.data`.
+   - Both `k` entries are dead (overwritten, then deleted) → skipped. **The old values of `k` are gone.**
+   - `b` is live. `4.data` is full, so a new `5.data` is started → `b` is copied there.
+   - Switch-over, then `1.data` is deleted.
 2. Merging `2.data`:
-   - `k`'s tombstone (seq 5). The other files are `3.data` (active, `minSeq` ≥ 7), `4.data` (`minSeq` 1) and `5.data` (`minSeq` 4). `4.data` and `5.data` are this run's outputs, so they don't count. Nothing else is older than 5 → **dropped**.
+   - `k`'s tombstone (seq 5). The other files are `3.data` (`minSeq` ≥ 7), `4.data` (`minSeq` 1) and `5.data` (`minSeq` 4). `4.data` and `5.data` are this merge's outputs and don't count → **dropped**.
    - `c` is live → copied into `5.data`.
-   - Switch-over, then delete `2.data`.
+   - Switch-over, then `2.data` is deleted.
 
-If the outputs counted, `4.data` would force the tombstone to be kept, even though it holds only `a`. This is why `mergeRun` tracks every output it created (`outputs`), not just the one it's currently writing to (`out`).
+If the outputs counted, `4.data` would force the tombstone to be kept, even though it only holds `a`. That's why `mergeRun` tracks every output it created, not just the current one.
 
 **Example 2: the tombstone is kept.**
 
@@ -215,75 +275,84 @@ seq 5  put(c)      ┘─ 2.data   2 of 2 dead (100%) → selected
 seq 6  put(c)      ── 3.data (active), overwrites c
 ```
 
-Merge picks only `[2.data]`.
+Merge runs only `[2.data]`.
 
-- `k`'s tombstone (seq 4): `1.data` has `minSeq` 1 < 4 and stays on disk → **kept**. It is copied into a new `4.data`, with a hint record that has `flag = 1`.
+- `k`'s tombstone (seq 4): `1.data` has `minSeq` 1 < 4 and stays on disk → **kept**. It is copied into a new `4.data`.
 - The old `c` is dead → skipped. Then `2.data` is deleted.
 
-This matters because `1.data` really does still hold `put(k)` at seq 2. Without the tombstone, a restart would find `k` there with nothing saying it was deleted, and `k` would come back.
-
-The tombstone can go once `1.data` is merged, which skips the dead `k`. After that, nothing older than seq 4 remains, so the next merge of `4.data` drops it.
+`1.data` really does still hold `put(k)`, so the tombstone is what keeps `k` deleted across a restart. It can go once `1.data` has been merged, which skips the dead `k`. After that, nothing older than seq 4 remains, and the next merge of `4.data` drops it.
 
 **Other cases where a tombstone is kept:**
 
-- **The older file failed to merge,** for example because it's corrupted. It stays on disk, so it still counts (`TestMergeKeepsTombstoneWhenOlderFileFailsToMerge`).
-- **A `Delete` happens during a merge.** Say a merge has copied `b` into its output, and before the switch-over a `Delete(b)` gets seq 7 and lands in the active file. The switch for `b` is skipped, so the output now holds a dead `b` at seq 4. This merge never sees that tombstone, because it's in the active file. A later merge does, and by then the output is an ordinary older file with `minSeq` 4 < 7, so the tombstone is kept. That's correct, since the dead `b` is still there.
-- **A false positive.** If `1.data` in Example 2 held only `a` and `b`, with no `k`, its `minSeq` of 1 would still keep the tombstone. That's wasteful but not wrong (see the limitations below).
+- **The older file failed to merge,** for example because it is corrupted.
+- **A write during the copy phase left a dead copy** in a merge's output, as described under [Running a merge](#running-a-merge). The tombstone for it is in the active file, so that merge never sees it. A later merge does, and by then the output is an ordinary older file with a smaller `minSeq`, so the tombstone is kept. That's correct, since the dead copy is still there.
+- **A false positive.** If `1.data` in Example 2 held no `k` at all, its `minSeq` would still keep the tombstone. That's wasteful but not wrong.
 
-LSM trees have the same rule: a tombstone can only be dropped once nothing older remains below it. RocksDB, for example, drops tombstones when compacting into the bottom level.
+### Corrupted entries
 
-**Known limitations:**
+If merge finds an entry whose CRC doesn't match, **merging that file fails and the file is kept.** Skipping the bad entry and deleting the file would destroy data the keyDir may still point at. LevelDB and RocksDB behave the same way: compaction fails on a bad checksum and leaves its inputs alone, and repair is a separate, deliberate step.
 
-- **The check is conservative.** One old, fully live file that never qualifies for merging keeps every newer tombstone alive, even for keys that file never held. A per-key check (do any older files contain this key?) would be precise. LSM trees make that check cheap with Bloom filters.
-- **Re-merging kept tombstones.** Tombstones count as dead, so a merge output made only of kept tombstones looks 100% dead. The timer fallback will keep rewriting it while those tombstones are still needed. It's correct, but wasted work. Event-driven wake-ups don't cause this, because they only fire on a threshold crossing or a rotation.
+After that, merge **skips the file** (`corruptFiles`) instead of retrying it on every run. A retry can't fix corruption; it would only copy the same good entries again and fail again. The file stays on disk and still counts for the tombstone rule. The skip list lives in memory only. On the next `Open`, recovery truncates the file at the bad entry; see [Recovery](#recovery).
 
-### Recovery (phase 3, done)
+## Recovery
 
-`Open(dir)` rebuilds everything that lives only in memory (keyDir, per-file stats, `nextSeq`, `nextFileID`) from the files in the directory.
+`Open(dir)` rebuilds everything that lives only in memory: the keyDir, the file stats, `nextSeq` and `nextFileID`.
 
-1. **List the files.** Every `<number>.data` is loaded. A `.hint` file whose `.data` file is gone is deleted. A crash between the two removes in `removeFileLocked` can leave one behind, and a later file that reuses its number would otherwise be loaded through the stale hint.
-2. **Load each file**, from its hint file if it has a usable one (only merge output does), otherwise by scanning the data file.
-   - A hint is usable only if every record passes its CRC **and** the records end exactly where the data file ends. Anything else means a crash interrupted the merge that wrote it. The hint is then deleted and the data file is scanned instead. The whole hint is checked before any of it is applied, so a bad hint never leaves half its records in keyDir.
-3. **The highest sequence number wins, whatever order files load in.** Merge output gets higher file numbers than the data it holds, so load order says nothing about age. Recovery also remembers the sequence number of each **tombstone** it has seen. Otherwise a `delete(k)` loaded first would be undone by an older `put(k)` loaded after it. That map is thrown away once loading is done.
-4. **An equal sequence number is the same write found twice**, not a conflict. A merge that crashed before deleting its input, or whose copy lost a race with a concurrent write, leaves a copy with the original's sequence number. The first one found stays, and the other is counted as dead.
-5. **Stats:** every entry is counted as dead while loading (which also sets `minSeq`). Then every entry keyDir points at is marked live. Merge decisions therefore survive a restart.
-6. **Files with no entries are deleted:** an active file nothing was written to, or a file truncated to nothing. Otherwise one would pile up on every restart, since merge never picks a file without stats.
-7. `nextSeq` = highest sequence number seen + 1, and `nextFileID` = highest file number + 1.
-8. **A fresh active file is started on every `Open`**, as Riak's Bitcask does. Old files stay immutable, and nothing is ever appended after a damaged tail.
+1. **List the files.** Every `<number>.data` is loaded. A `.hint` file whose `.data` file is gone is deleted. A crash between merge's two deletes can leave one behind, and a later file that reused its number would otherwise be loaded through the stale hint.
+2. **Load each file** from its hint file if it has a usable one, and otherwise by scanning the data file.
+   - A hint is usable only if every record passes its CRC **and** the records tile the data file: each record's entry starts where the previous one ended, and the last one ends where the data file ends. A crash during the merge that wrote the hint shows up as a mismatch at the end. The same check also catches a missing, duplicated or misplaced record, which a single total (sum of sizes, or end of the last record) could miss if two mistakes cancelled out. If the hint isn't usable, it is deleted and the data file is scanned instead.
+   - The whole hint is checked before any of it is applied, so a bad hint never leaves half its records in the keyDir.
+3. **The highest sequence number wins, whatever order files load in.** File numbers say nothing about age. Recovery also remembers the sequence number of each **tombstone** it sees. Otherwise a `delete(k)` loaded first would be undone by an older `put(k)` loaded after it. That map is discarded after loading.
+4. **An equal sequence number is the same write found twice,** not a conflict. For example, merge copied an entry, then crashed before deleting the original. The first copy found stays, and the other is counted as dead.
+5. **Rebuild stats:** every entry is counted as dead while loading, which also sets `minSeq`. Then every entry the keyDir points at is marked live. Merge decisions therefore survive a restart.
+6. **Delete files with no entries,** such as an active file nothing was written to. Otherwise one would pile up on every restart.
+7. **Set the counters:** `nextSeq` = highest sequence number seen + 1, and `nextFileID` = highest file number + 1.
+8. **Start a fresh active file,** as Riak's Bitcask does. Old files stay immutable, and nothing is ever appended after a damaged tail.
 
-**Damaged entries (point-in-time recovery).** A crash in the middle of a write leaves a damaged last entry: cut short, zero-filled, or failing its CRC. While scanning, recovery stops at the first such entry and **truncates** the file there. If it didn't, merge would fail on that file every time. This is RocksDB's default policy for its write-ahead log (`kPointInTimeRecovery`).
+**Damaged entries.** A crash in the middle of a write leaves a damaged last entry: cut short, zero-filled, or failing its CRC. When scanning, recovery stops at the first such entry and **truncates** the file there. Without that, merge would fail on the file every time. This is "point-in-time" recovery, RocksDB's default for its write-ahead log.
 
-A crash in the middle of a merge needs no special handling. Leftover output either has a good hint (step 2), or is scanned and truncated like any other file, and its duplicates are handled by step 4.
+**A crash in the middle of a merge** needs no special handling. A leftover output either has a valid hint, or it's scanned and truncated like any other file. Its duplicate entries are handled by step 4.
 
-**Known limitations:**
+## Concurrency
 
-- **A bit flip in the middle of a file looks like a torn tail,** so the entries after it in that file are lost too. Telling the two apart needs a framed format, like LevelDB's 32 KB log blocks.
-- **One partly filled file per restart.** Small, mostly live files never qualify for merging, so frequent restarts leave many of them. Riak merges small files separately (`small_file_threshold`).
-- **No lock on the directory.** Two processes opening the same directory would corrupt it. Riak takes a lock file for this.
+| Lock | Protects | Held by |
+|---|---|---|
+| `mtx` (`RWMutex`) | keyDir, file handles, file stats, sequence and file-number counters | `Get` (read lock); `Put`/`Delete` (write lock); `Merge` briefly per step |
+| `mergeMtx` (`Mutex`) | one merge at a time, plus `corruptFiles` | `Merge`, `Close`, `Open`, for their whole duration |
 
-## Status / TODO
+- **Lock order:** `mergeMtx` is always taken before `mtx`, never while holding it, to avoid deadlocks.
+- **Go mutexes aren't re-entrant.** Helpers that expect the caller to already hold `mtx` end in `Locked` (for example, `statsLocked` and `activeFileLocked`).
+- **`Close`** closes the merger's stop channel, waits for the goroutine to exit, and then takes both locks to close files. `closeOnce` makes it safe to call twice.
 
-Done:
-- [x] Put / Get / Delete with tombstones
-- [x] Data file rotation
-- [x] CRC on data entries and hint entries
-- [x] Merge with hint files and a concurrency-safe keyDir switch
-- [x] Background merger (`StartMerger`) and `Close`
-- [x] Merge phase 1: per-file stats and threshold-based file selection
-- [x] Event-driven merge trigger (threshold crossing, rotation) with a timer fallback
-- [x] A corrupted entry fails that file's merge instead of being skipped
-- [x] Merge phase 2: sequence numbers, fresh output files with one numbering scheme, tombstone forwarding
-- [x] Phase 3: `Open(dir)` and crash recovery
+## Limitations and future work
 
-Not done:
-- [ ] No fsync on the write path (`Put`/`Delete`), the same as Bitcask's default `sync_strategy = none`. Writes survive a process crash (they're in the OS page cache), but an OS crash or power loss can lose the last few seconds. Merge does fsync its output and the directory before deleting old files. An optional `SyncOnPut` could come later.
-- [ ] Parked: single-read `Get` (needs `decodeDataEntry`; benchmark first), guarding against corrupted size fields (a garbage size can make `readDataEntry` allocate a huge buffer), `ErrClosed` after `Close`, a lock file on the directory.
+**Design trade-offs (deliberate):**
 
-## Run
+- **No fsync on `Put`.** See [Durability](#durability). A `SyncOnPut` option, or group commit as LevelDB and RocksDB do, could be added.
+- **The tombstone check is conservative.** One old, fully live file that never qualifies for merging keeps every newer tombstone alive, even for keys it never held. A per-key check would be precise, and LSM trees make that cheap with Bloom filters.
+- **Kept tombstones get re-merged.** An output made only of kept tombstones looks 100% dead, so the timer keeps rewriting it while they're still needed. It's correct, but wasted work.
+- **A bit flip in the middle of a file looks like a torn tail,** so recovery also loses the entries after it in that file. Telling the two apart needs a framed format, like LevelDB's 32 KB log blocks.
+- **One partly filled file per restart.** Small, mostly live files never qualify for merging. Riak merges small files separately (`small_file_threshold`).
 
-```bash
-cd bitcask && go run .
-go test -race ./...
-```
+**Not done yet:**
 
-`main()` opens the store in the current directory, then writes and reads back 10,000 keys, creating `1.data`, `2.data` and so on. Running it again reopens the same files: recovery loads them and writing continues in a new file.
+- A lock file on the directory, so two processes can't open the same store.
+- `ErrClosed` from operations after `Close`.
+- A guard against corrupted size fields: a garbage length can make `readDataEntry` allocate a huge buffer.
+- A single-read `Get` that uses the value size in the keyDir. Benchmark first.
+
+## Code layout
+
+| File              | What's in it |
+|-------------------|--------------|
+| `bitcask.go`      | `BitCask` struct, `Open`/`Close`, file stats, write path, read path, recovery |
+| `merge.go`        | `Merge`, `StartMerger`, file selection, tombstone rule, merge output files |
+| `format.go`       | On-disk formats: `dataEntry` and `hintRecord`, how they are encoded and read |
+| `main.go`         | Demo program |
+| `bitcask_test.go` | Tests, grouped by area: basics, formats, merge, tombstones, file selection, concurrency, recovery |
+
+## References
+
+- [Bitcask: A Log-Structured Hash Table for Fast Key/Value Data](https://riak.com/assets/bitcask-intro.pdf) (the original paper)
+- [Riak's Bitcask source](https://github.com/basho/bitcask)
+- [RocksDB wiki](https://github.com/facebook/rocksdb/wiki): compaction, tombstones, WAL recovery modes
