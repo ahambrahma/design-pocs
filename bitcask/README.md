@@ -345,8 +345,9 @@ After that, merge **skips the file** (`corruptFiles`) instead of retrying it on 
 
 | File              | What's in it |
 |-------------------|--------------|
-| `bitcask.go`      | `BitCask` struct, `Open`/`Close`, file stats, write path, read path, recovery |
+| `bitcask.go`      | `BitCask` struct, `Open`/`Close`, file stats, write path, read path |
 | `merge.go`        | `Merge`, `StartMerger`, file selection, tombstone rule, merge output files |
+| `recovery.go`     | What `Open` does to rebuild state from disk: loading hint and data files, truncating damaged tails |
 | `format.go`       | On-disk formats: `dataEntry` and `hintRecord`, how they are encoded and read |
 | `main.go`         | Demo program |
 | `bitcask_test.go` | Tests, grouped by area: basics, formats, merge, tombstones, file selection, concurrency, recovery |
